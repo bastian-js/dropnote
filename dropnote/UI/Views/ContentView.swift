@@ -15,8 +15,6 @@ struct ContentView: View {
     @State private var editedTabTitle: String = ""
     @FocusState private var isTextFieldFocused: Bool
 
-    @State private var showDeleteAlert: Bool = false
-    @State private var deleteNoteID: UUID?
     @State private var showWordCounter: Bool
 
     @State private var searchText: String = ""
@@ -87,14 +85,20 @@ struct ContentView: View {
             .onDisappear {
                 store.saveNow()
             }
-            .alert("Delete note?", isPresented: $showDeleteAlert) {
-                Button("Delete", role: .destructive) {
-                    if let id = deleteNoteID { deleteNote(id: id) }
-                    deleteNoteID = nil
+            .onReceive(NotificationCenter.default.publisher(for: .popoverShowTodosRequested)) { _ in
+                guard showTodoTab else { return }
+                relockOnSwitchIfNeeded()
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showingTodoTab = true
+                    showingTranscriptionTab = false
                 }
-                Button("Cancel", role: .cancel) { deleteNoteID = nil }
-            } message: {
-                Text("This note will be deleted permanently")
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .popoverSelectNoteIndexRequested)) { notification in
+                guard let index = notification.object as? Int else { return }
+                selectVisibleNote(at: index)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .popoverNewNoteRequested)) { _ in
+                addNote()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SettingsChanged"))) { _ in
                 let s = SettingsService.shared.settings
@@ -163,10 +167,7 @@ struct ContentView: View {
                     isEditingTabTitle: $isEditingTabTitle,
                     editedTabTitle: $editedTabTitle,
                     isTextFieldFocused: $isTextFieldFocused,
-                    onRequestDelete: { id in
-                        deleteNoteID = id
-                        showDeleteAlert = true
-                    },
+                    onRequestDelete: { id in deleteNote(id: id) },
                     onRename: { id, title in store.setTitle(title, id: id) },
                     onRequestTogglePin: { id in store.togglePin(id: id) },
                     onRequestToggleLock: { id in toggleLock(noteID: id) },
@@ -213,10 +214,7 @@ struct ContentView: View {
                     EditorToolbar(
                         noteID: activeID,
                         isContentHidden: store.note(activeID)?.isHidden(unlockedIDs: unlockedNoteIDs) ?? false,
-                        onRequestDelete: { id in
-                            deleteNoteID = id
-                            showDeleteAlert = true
-                        },
+                        onRequestDelete: { id in deleteNote(id: id) },
                         onRequestAddNote: { addNote() },
                         onRequestTogglePin: { id in store.togglePin(id: id) },
                         onRequestToggleLock: { id in toggleLock(noteID: id) }
@@ -227,6 +225,12 @@ struct ContentView: View {
             }
             .padding(.top, 8)
             .frame(width: popoverSize.width, height: popoverSize.height)
+            .overlay(alignment: .bottom) {
+                // Sits just above the editor toolbar.
+                UndoDeleteToast()
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, showEditorToolbar ? 54 : 14)
+            }
             .background(
                 Color.clear
                     .contentShape(Rectangle())
@@ -332,7 +336,12 @@ struct ContentView: View {
     @ViewBuilder
     private func noteArea(visible: [Note], activeID: UUID?) -> some View {
         if showingTodoTab {
-            TodoListView(todos: $todoService.todos, hideCompleted: true, onSave: todoService.save)
+            TodoListView(
+                todos: $todoService.todos,
+                hideCompleted: true,
+                onSave: todoService.save,
+                onOpenNote: { id in openNoteFromTodo(id) }
+            )
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
                 .transition(.opacity)
@@ -470,6 +479,13 @@ struct ContentView: View {
                 showSettingsMenu = false
                 openFullWindow()
             }
+            settingsMenuButton(
+                title: store.trash.isEmpty ? "Recently Deleted" : "Recently Deleted (\(store.trash.count))",
+                icon: "trash"
+            ) {
+                showSettingsMenu = false
+                openFullWindow(selecting: .trash)
+            }
             Divider()
             settingsMenuButton(title: "Quit DropNote", icon: "power") {
                 showSettingsMenu = false
@@ -517,6 +533,31 @@ struct ContentView: View {
 
     private func addNote() {
         addNote(withText: "")
+    }
+
+    /// ⌘1–⌘8 pick that tab, ⌘9 (sent as `Int.max`) the last one.
+    private func selectVisibleNote(at index: Int) {
+        let visible = visibleNotes
+        guard !visible.isEmpty else { return }
+        let clamped = index == Int.max ? visible.count - 1 : index
+        guard visible.indices.contains(clamped) else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            selectedNoteID = visible[clamped].id
+            showingTodoTab = false
+            showingTranscriptionTab = false
+        }
+    }
+
+    /// From a todo's "made from" link back to its note.
+    private func openNoteFromTodo(_ id: UUID) {
+        guard store.contains(id) else { return }
+        searchText = ""
+        isSearching = false
+        withAnimation(.easeInOut(duration: 0.15)) {
+            selectedNoteID = id
+            showingTodoTab = false
+            showingTranscriptionTab = false
+        }
     }
 
     private func addNote(withText text: String) {
@@ -621,7 +662,7 @@ struct ContentView: View {
         }
     }
 
-    private func openFullWindow() {
+    private func openFullWindow(selecting selection: FullWindowSelection? = nil) {
         DispatchQueue.main.async {
             if let appDelegate = AppDelegate.shared,
                let popover = appDelegate.popover,
@@ -629,7 +670,11 @@ struct ContentView: View {
                 popover.performClose(nil)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                FullWindowController.shared.show()
+                if let selection {
+                    FullWindowController.shared.show(selecting: selection)
+                } else {
+                    FullWindowController.shared.show()
+                }
             }
         }
     }

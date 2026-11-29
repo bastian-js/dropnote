@@ -7,20 +7,18 @@ struct SettingsView: View {
     @State private var showInDock = SettingsService.shared.settings.showInDock
     @State private var startOnBoot = SettingsService.shared.settings.startOnBoot
     @State private var showWordCounter = SettingsService.shared.settings.showWordCounter
-    @State private var searchHotKey = SettingsService.shared.settings.searchHotKey
     @State private var themeMode = SettingsService.shared.settings.themeMode
     @State private var showSearchRecentNotes = SettingsService.shared.settings.showSearchRecentNotes
     @State private var showTodoTab = SettingsService.shared.settings.showTodoTab
     @State private var showTodoTabTitle = SettingsService.shared.settings.showTodoTabTitle
     @State private var showTranscriptionTab = SettingsService.shared.settings.showTranscriptionTab
     @State private var showTranscriptionTabTitle = SettingsService.shared.settings.showTranscriptionTabTitle
-    @State private var fullWindowHotKey = SettingsService.shared.settings.fullWindowHotKey
-    @State private var searchHotKeyError: String? = nil
-    @State private var fullWindowHotKeyError: String? = nil
-    @State private var isRecordingHotKey = false
-    @State private var isRecordingFullWindowHotKey = false
+    @State private var hotKeys: [HotKeySlot: HotKeySettings] = SettingsView.hotKeys(from: SettingsService.shared.settings)
+    @State private var hotKeyErrors: [HotKeySlot: String] = [:]
+    @State private var recordingSlot: HotKeySlot? = nil
     @State private var hotKeyMonitor: Any?
-    @State private var fullWindowHotKeyMonitor: Any?
+    @State private var todoRemindersEnabled = SettingsService.shared.settings.todoRemindersEnabled
+    @State private var todoReminderHour = SettingsService.shared.settings.todoReminderHour
     @State private var popoverSizeLocked = SettingsService.shared.settings.popoverSizeLocked
     @State private var showEditorToolbar = SettingsService.shared.settings.showEditorToolbar
     @State private var accentColorHex = SettingsService.shared.settings.accentColorHex
@@ -148,7 +146,6 @@ struct SettingsView: View {
         }
         .onDisappear {
             stopRecordingHotKey()
-            stopRecordingFullWindowHotKey()
         }
     }
 
@@ -222,6 +219,26 @@ struct SettingsView: View {
                 ) { updateSetting(showTranscriptionTabTitle: $0) }
             }
 
+            settingCard(title: "Reminders") {
+                toggleRow(
+                    title: "Due-date reminders",
+                    subtitle: "Get a notification on the day a todo is due — with Done and Tomorrow buttons",
+                    isOn: $todoRemindersEnabled
+                ) { updateSetting(todoRemindersEnabled: $0) }
+
+                if todoRemindersEnabled {
+                    Divider().padding(.vertical, 4)
+                    HStack {
+                        Text("Remind at")
+                            .font(.callout.weight(.semibold))
+                        Spacer()
+                        Stepper(reminderHourLabel, value: $todoReminderHour, in: 0...23)
+                            .onChange(of: todoReminderHour) { _, v in updateSetting(todoReminderHour: v) }
+                            .fixedSize()
+                    }
+                }
+            }
+
             settingCard(title: "Menu Bar") {
                 toggleRow(
                     title: "Todo badge",
@@ -257,25 +274,29 @@ struct SettingsView: View {
             }
 
             settingCard(title: "Shortcuts") {
-                shortcutRow(
-                    title: "Global search",
-                    subtitle: "Open search from anywhere",
-                    hotKey: hotKeyDisplayString(searchHotKey),
-                    isRecording: isRecordingHotKey,
-                    error: searchHotKeyError,
-                    onRecord: { isRecordingHotKey ? stopRecordingHotKey() : startRecordingHotKey() }
-                )
+                ForEach(Array(HotKeySlot.allCases.enumerated()), id: \.element) { index, slot in
+                    if index > 0 {
+                        Divider().padding(.vertical, 4)
+                    }
+                    shortcutRow(
+                        title: slot.title,
+                        subtitle: slot.subtitle,
+                        hotKey: hotKeyDisplayString(hotKeys[slot] ?? slot.defaultValue),
+                        isRecording: recordingSlot == slot,
+                        error: hotKeyErrors[slot],
+                        onRecord: { recordingSlot == slot ? stopRecordingHotKey() : startRecordingHotKey(for: slot) }
+                    )
+                }
+            }
 
-                Divider().padding(.vertical, 4)
-
-                shortcutRow(
-                    title: "Notes window",
-                    subtitle: "Open the full notes window",
-                    hotKey: hotKeyDisplayString(fullWindowHotKey),
-                    isRecording: isRecordingFullWindowHotKey,
-                    error: fullWindowHotKeyError,
-                    onRecord: { isRecordingFullWindowHotKey ? stopRecordingFullWindowHotKey() : startRecordingFullWindowHotKey() }
-                )
+            settingCard(title: "Capture From Anywhere") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Select text in any app, then right-click → Services → **Add to DropNote Inbox** or **New DropNote from Selection**.")
+                    Text("You can also drag text, links or text files onto the menu bar icon to turn them into a note.")
+                }
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             Text("Current version: \(appVersion)")
@@ -473,6 +494,8 @@ struct SettingsView: View {
     private func performResetSettings() {
         let fresh = AppSettings()
         SettingsService.shared.updateSetting(fresh)
+        // The shortcuts are live registrations, not just stored values.
+        HotKeyManager.shared.registerAll(from: fresh)
         reloadSettingsFromService()
         NotificationCenter.default.post(name: Notification.Name("SettingsChanged"), object: nil)
     }
@@ -931,8 +954,9 @@ struct SettingsView: View {
         showInDock = s.showInDock
         startOnBoot = s.startOnBoot
         showWordCounter = s.showWordCounter
-        searchHotKey = s.searchHotKey
-        fullWindowHotKey = s.fullWindowHotKey
+        hotKeys = Self.hotKeys(from: s)
+        todoRemindersEnabled = s.todoRemindersEnabled
+        todoReminderHour = s.todoReminderHour
         themeMode = s.themeMode
         showSearchRecentNotes = s.showSearchRecentNotes
         showTodoTab = s.showTodoTab
@@ -952,8 +976,6 @@ struct SettingsView: View {
         showInDock: Bool? = nil,
         startOnBoot: Bool? = nil,
         showWordCounter: Bool? = nil,
-        searchHotKey: HotKeySettings? = nil,
-        fullWindowHotKey: HotKeySettings? = nil,
         themeMode: String? = nil,
         showSearchRecentNotes: Bool? = nil,
         showTodoTab: Bool? = nil,
@@ -966,14 +988,14 @@ struct SettingsView: View {
         accentColorHex: String? = nil,
         showTodoBadge: Bool? = nil,
         noteRelockMode: String? = nil,
-        noteRelockMinutes: Int? = nil
+        noteRelockMinutes: Int? = nil,
+        todoRemindersEnabled: Bool? = nil,
+        todoReminderHour: Int? = nil
     ) {
         var s = SettingsService.shared.settings
         if let v = showInDock            { s.showInDock = v }
         if let v = startOnBoot           { s.startOnBoot = v }
         if let v = showWordCounter       { s.showWordCounter = v }
-        if let v = searchHotKey          { s.searchHotKey = v }
-        if let v = fullWindowHotKey      { s.fullWindowHotKey = v }
         if let v = themeMode             { s.themeMode = v }
         if let v = showSearchRecentNotes { s.showSearchRecentNotes = v }
         if let v = showTodoTab           { s.showTodoTab = v }
@@ -987,78 +1009,76 @@ struct SettingsView: View {
         if let v = showTodoBadge         { s.showTodoBadge = v }
         if let v = noteRelockMode        { s.noteRelockMode = v }
         if let v = noteRelockMinutes     { s.noteRelockMinutes = v }
+        if let v = todoRemindersEnabled  { s.todoRemindersEnabled = v }
+        if let v = todoReminderHour      { s.todoReminderHour = v }
         SettingsService.shared.updateSetting(s)
         NotificationCenter.default.post(name: Notification.Name("SettingsChanged"), object: nil)
     }
 
     // MARK: - Hot Key Recording
 
-    private func startRecordingHotKey() {
-        searchHotKeyError = nil
-        isRecordingHotKey = true
+    private static func hotKeys(from settings: AppSettings) -> [HotKeySlot: HotKeySettings] {
+        Dictionary(uniqueKeysWithValues: HotKeySlot.allCases.map { ($0, settings[keyPath: $0.settingsKeyPath]) })
+    }
+
+    private var reminderHourLabel: String {
+        var components = DateComponents()
+        components.hour = todoReminderHour
+        components.minute = 0
+        let date = Calendar.current.date(from: components) ?? Date()
+        return date.formatted(date: .omitted, time: .shortened)
+    }
+
+    private func startRecordingHotKey(for slot: HotKeySlot) {
+        stopRecordingHotKey()
+        hotKeyErrors[slot] = nil
+        recordingSlot = slot
         hotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            self.handleRecordedHotKey(event)
+            self.handleRecordedHotKey(event, for: slot)
             return nil
         }
     }
 
     private func stopRecordingHotKey() {
-        isRecordingHotKey = false
+        recordingSlot = nil
         if let monitor = hotKeyMonitor { NSEvent.removeMonitor(monitor); hotKeyMonitor = nil }
     }
 
-    private func handleRecordedHotKey(_ event: NSEvent) {
+    private func handleRecordedHotKey(_ event: NSEvent, for slot: HotKeySlot) {
+        defer { stopRecordingHotKey() }
+
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         guard !flags.isEmpty else {
-            searchHotKeyError = "Please include at least one modifier key."
-            stopRecordingHotKey(); return
+            hotKeyErrors[slot] = "Please include at least one modifier key."
+            return
         }
         let modifiers = carbonModifiers(from: flags)
         let keyCode = UInt32(event.keyCode)
         let keyLabel = event.charactersIgnoringModifiers?.uppercased() ?? "Key \(keyCode)"
         let newHotKey = HotKeySettings(keyCode: keyCode, modifiers: modifiers, keyLabel: keyLabel)
-        if HotKeyManager.shared.updateGlobalSearchHotKey(keyCode: keyCode, modifiers: modifiers) {
-            searchHotKey = newHotKey
-            updateSetting(searchHotKey: newHotKey)
-            searchHotKeyError = nil
+
+        // Two DropNote shortcuts on the same keys would silently shadow each other.
+        if let clash = HotKeySlot.allCases.first(where: { other in
+            other != slot && hotKeys[other]?.keyCode == keyCode && hotKeys[other]?.modifiers == modifiers
+        }) {
+            hotKeyErrors[slot] = "Already used for “\(clash.title)”."
+            return
+        }
+
+        if HotKeyManager.shared.register(slot, keyCode: keyCode, modifiers: modifiers) {
+            hotKeys[slot] = newHotKey
+            var s = SettingsService.shared.settings
+            s[keyPath: slot.settingsKeyPath] = newHotKey
+            SettingsService.shared.updateSetting(s)
+            NotificationCenter.default.post(name: Notification.Name("SettingsChanged"), object: nil)
+            hotKeyErrors[slot] = nil
         } else {
-            searchHotKeyError = "Shortcut already in use. Try another one."
+            // Keep the old shortcut working instead of leaving the slot unbound.
+            if let old = hotKeys[slot] {
+                HotKeyManager.shared.register(slot, keyCode: old.keyCode, modifiers: old.modifiers)
+            }
+            hotKeyErrors[slot] = "Shortcut already in use. Try another one."
         }
-        stopRecordingHotKey()
-    }
-
-    private func startRecordingFullWindowHotKey() {
-        fullWindowHotKeyError = nil
-        isRecordingFullWindowHotKey = true
-        fullWindowHotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            self.handleRecordedFullWindowHotKey(event)
-            return nil
-        }
-    }
-
-    private func stopRecordingFullWindowHotKey() {
-        isRecordingFullWindowHotKey = false
-        if let monitor = fullWindowHotKeyMonitor { NSEvent.removeMonitor(monitor); fullWindowHotKeyMonitor = nil }
-    }
-
-    private func handleRecordedFullWindowHotKey(_ event: NSEvent) {
-        let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        guard !flags.isEmpty else {
-            fullWindowHotKeyError = "Please include at least one modifier key."
-            stopRecordingFullWindowHotKey(); return
-        }
-        let modifiers = carbonModifiers(from: flags)
-        let keyCode = UInt32(event.keyCode)
-        let keyLabel = event.charactersIgnoringModifiers?.uppercased() ?? "Key \(keyCode)"
-        let newHotKey = HotKeySettings(keyCode: keyCode, modifiers: modifiers, keyLabel: keyLabel)
-        if HotKeyManager.shared.updateFullWindowHotKey(keyCode: keyCode, modifiers: modifiers) {
-            fullWindowHotKey = newHotKey
-            updateSetting(fullWindowHotKey: newHotKey)
-            fullWindowHotKeyError = nil
-        } else {
-            fullWindowHotKeyError = "Shortcut already in use. Try another one."
-        }
-        stopRecordingFullWindowHotKey()
     }
 
     private func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
@@ -1189,5 +1209,27 @@ private struct CustomAccentPicker: View {
     private func applyHex() {
         guard let color = Color(hex: hexInput) else { return }
         onSelect(color.hexString)
+    }
+}
+
+// MARK: - Shortcut labels
+
+private extension HotKeySlot {
+    var title: String {
+        switch self {
+        case .search:     return "Global search"
+        case .fullWindow: return "Notes window"
+        case .popover:    return "Open DropNote"
+        case .capture:    return "Quick capture"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .search:     return "Open search from anywhere"
+        case .fullWindow: return "Open the full notes window"
+        case .popover:    return "Show the menu bar popover, ready to type"
+        case .capture:    return "Add a line to your Inbox note without leaving the app you're in"
+        }
     }
 }

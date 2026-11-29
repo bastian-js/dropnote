@@ -4,6 +4,21 @@ import ServiceManagement
 import ObjectiveC
 import Combine
 
+/// Which part of the popover to show when opening it programmatically.
+enum PopoverTab {
+    case notes
+    case todos
+}
+
+extension Notification.Name {
+    /// Popover → show the todo tab.
+    static let popoverShowTodosRequested = Notification.Name("PopoverShowTodosRequested")
+    /// Popover ⌘1–⌘9. `object` is the zero-based index; ⌘9 sends `Int.max` (last note).
+    static let popoverSelectNoteIndexRequested = Notification.Name("PopoverSelectNoteIndexRequested")
+    /// Popover ⌘N.
+    static let popoverNewNoteRequested = Notification.Name("PopoverNewNoteRequested")
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate!
 
@@ -15,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private weak var todoBadgeView: NSView?
     private(set) var isHoldingPopoverForAuth = false
+    private let servicesProvider = ServicesProvider()
+    /// Retained here: the status item's window only holds its delegate weakly.
+    private var statusItemDropHandler: StatusItemDropHandler?
     /// Bumped by every `beginAuthenticationHold()`, so a late focus retry from an
     /// earlier prompt can't release the hold of a newer one.
     private var authHoldGeneration = 0
@@ -31,29 +49,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyStartupSetting()
         checkAndShowOnboarding()
         ExpiryManager.shared.start()
+
+        // "Add to DropNote Inbox" / "New DropNote from Selection" in every
+        // app's Services menu (declared in Info.plist under NSServices).
+        NSApp.servicesProvider = servicesProvider
+        NSUpdateDynamicServices()
     }
 
     @objc func togglePopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            showPopover(activate: false)
+        }
+    }
+
+    /// The global "Open DropNote" shortcut. DropNote is usually not the active
+    /// app at that moment, so it has to activate to take the keyboard.
+    func togglePopoverFromHotKey() {
+        if popover.isShown && NSApp.isActive {
+            popover.performClose(nil)
+        } else {
+            showPopover()
+        }
+    }
+
+    /// Opens the popover, optionally on a specific note or on the todo tab, with
+    /// the editor ready for typing (the caret goes back to where it was in that
+    /// note).
+    func showPopover(selecting noteID: UUID? = nil, tab: PopoverTab = .notes, activate: Bool = true) {
+        guard let button = statusItem.button else { return }
+        if let noteID { SearchManager.shared.openNote(noteID) }
+
+        if !popover.isShown {
+            if activate { NSApp.activate(ignoringOtherApps: true) }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            // Make the window key AND make the NSTextView first responder so that
-            // keyboard shortcuts (Cmd+V etc.) reach it without requiring a click first.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                guard let window = self.popover.contentViewController?.view.window else { return }
-                window.makeKey()
-                if let tv = NSTextView.findInWindow(window) {
-                    window.makeFirstResponder(tv)
-                }
+        }
+
+        // Make the window key AND make the NSTextView first responder so that
+        // keyboard shortcuts (Cmd+V etc.) reach it without requiring a click first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            if tab == .todos {
+                NotificationCenter.default.post(name: .popoverShowTodosRequested, object: nil)
+            }
+            guard let window = self.popover.contentViewController?.view.window else { return }
+            window.makeKey()
+            if tab == .notes, let tv = NSTextView.findInWindow(window) {
+                window.makeFirstResponder(tv)
             }
         }
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        HotKeyManager.shared.unregisterGlobalSearchHotKey()
+        HotKeyManager.shared.unregisterAll()
         if let m = popoverKeyMonitor { NSEvent.removeMonitor(m) }
     }
 
@@ -67,7 +116,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image?.isTemplate = true
             button.action = #selector(togglePopover(_:))
             setupTodoBadge(on: button)
+            setupDropTarget(on: button)
         }
+    }
+
+    /// Text, links and text files dropped on the icon become new notes.
+    private func setupDropTarget(on button: NSStatusBarButton) {
+        guard let window = button.window else {
+            // The status item's window can appear a run-loop turn later.
+            DispatchQueue.main.async { [weak self, weak button] in
+                guard let self, let button, button.window != nil else { return }
+                self.setupDropTarget(on: button)
+            }
+            return
+        }
+        let handler = StatusItemDropHandler(button: button)
+        statusItemDropHandler = handler
+        window.registerForDraggedTypes(StatusItemDropHandler.acceptedTypes)
+        window.delegate = handler
     }
 
     // MARK: - Menu Bar Todo Badge
@@ -161,6 +227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
         editMenu.addItem(.separator())
         editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenu.addItem(.separator())
+        editMenu.addItem(findItem("Find…", .showFindInterface, key: "f"))
+        editMenu.addItem(findItem("Find Next", .nextMatch, key: "g"))
+        editMenu.addItem(findItem("Find Previous", .previousMatch, key: "g", shift: true))
+        editMenu.addItem(findItem("Use Selection for Find", .setSearchString, key: "e"))
 
         // ── Format menu ───────────────────────────────────────────────
         let formatMenuItem = NSMenuItem()
@@ -187,7 +258,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         newNoteItem.target = self
         formatMenu.addItem(newNoteItem)
 
+        let todoItem = NSMenuItem(
+            title: "Make Todo from Line",
+            action: #selector(DropNoteTextView.makeTodoFromLine(_:)),
+            keyEquivalent: "t"
+        )
+        todoItem.keyEquivalentModifierMask = [.command, .shift]
+        formatMenu.addItem(todoItem)
+
         NSApplication.shared.mainMenu = mainMenu
+    }
+
+    /// An Edit-menu item driving the text view's find bar. The action goes to the
+    /// first responder; the tag tells it which find action to run.
+    private func findItem(_ title: String, _ action: NSTextFinder.Action, key: String, shift: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: key)
+        item.keyEquivalentModifierMask = shift ? [.command, .shift] : .command
+        item.tag = action.rawValue
+        return item
     }
 
     private func setupPopoverKeyMonitor() {
@@ -196,14 +284,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // no window is key). If any other window (e.g. the full notes window) is key
         // we must let events flow normally so that window's text view can handle them.
         popoverKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard let self,
                   self.popover.isShown,
-                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  let ch = event.charactersIgnoringModifiers,
+                  flags == .command || flags == [.command, .shift],
+                  let ch = event.charactersIgnoringModifiers?.lowercased(),
                   let popoverWindow = self.popover.contentViewController?.view.window else { return event }
 
             let keyWindow = NSApp.keyWindow
             guard keyWindow == nil || keyWindow == popoverWindow else { return event }
+
+            if flags == [.command, .shift] {
+                // ⇧⌘T: the current line becomes a todo.
+                guard ch == "t", let tv = NSTextView.findInWindow(popoverWindow) as? DropNoteTextView else { return event }
+                tv.makeTodoFromLine(nil)
+                return nil
+            }
+
+            // Popover navigation — doesn't need an editor on screen.
+            switch ch {
+            case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+                // Like browser tabs: ⌘9 is always the last note.
+                let index = ch == "9" ? Int.max : (Int(ch) ?? 1) - 1
+                NotificationCenter.default.post(name: .popoverSelectNoteIndexRequested, object: index)
+                return nil
+            case "w":
+                self.popover.performClose(nil)
+                return nil
+            case "n":
+                NotificationCenter.default.post(name: .popoverNewNoteRequested, object: nil)
+                return nil
+            default:
+                break
+            }
 
             guard let tv = NSTextView.findInWindow(popoverWindow) else { return event }
 
@@ -215,10 +328,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "z":
                 if event.modifierFlags.contains(.shift) { tv.undoManager?.redo() }
                 else { tv.undoManager?.undo() }
+            case "f": Self.performFind(.showFindInterface, in: tv)
+            case "g": Self.performFind(.nextMatch, in: tv)
+            case "e": Self.performFind(.setSearchString, in: tv)
             default: return event
             }
             return nil
         }
+    }
+
+    private static func performFind(_ action: NSTextFinder.Action, in textView: NSTextView) {
+        let sender = NSMenuItem()
+        sender.tag = action.rawValue
+        textView.window?.makeFirstResponder(textView)
+        textView.performTextFinderAction(sender)
     }
 
     private func setupNotifications() {
@@ -236,11 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        let hotKey = SettingsService.shared.settings.searchHotKey
-        HotKeyManager.shared.registerGlobalSearchHotKey(keyCode: hotKey.keyCode, modifiers: hotKey.modifiers)
-
-        let fwHotKey = SettingsService.shared.settings.fullWindowHotKey
-        HotKeyManager.shared.registerFullWindowHotKey(keyCode: fwHotKey.keyCode, modifiers: fwHotKey.modifiers)
+        HotKeyManager.shared.registerAll(from: SettingsService.shared.settings)
 
         DispatchQueue.global(qos: .userInitiated).async {
             NoteSearchService.shared.indexNotes()

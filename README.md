@@ -70,6 +70,11 @@ Built with **SwiftUI** and **AppKit** — fast, lightweight, and local-first. Yo
 | **Tabs & pinned notes** | Keep important notes at the top; drag to reorder |
 | **Full-text search** | Find any note or todo instantly with `⌘ + ⌥ + F` |
 | **Full window mode** | Distraction-free writing with `⌘ + ⌥ + N` |
+| **Open from anywhere** | `⌃ + ⌥ + D` opens the popover, caret right where you left it |
+| **Quick capture** | `⌃ + ⌥ + C` drops a line into your Inbox note without leaving the app you are in |
+| **Services & drag-and-drop** | Select text anywhere → Services → *Add to DropNote Inbox*, or drag text and text files onto the menu bar icon |
+| **Line → todo** | `⇧ + ⌘ + T` turns the current line into a todo that links back to its note |
+| **Due-date reminders** | A notification on the due day, with *Done* and *Tomorrow* buttons |
 
 **Write**
 
@@ -79,13 +84,18 @@ Built with **SwiftUI** and **AppKit** — fast, lightweight, and local-first. Yo
 | **Live Markdown** | Type `**bold**` and it formats as you go, no mode to toggle |
 | **Inline link previews** | Paste a link to get a title-and-favicon card right beneath it |
 | **Version history** | The last 10 local snapshots of each note, one click to restore |
+| **Find in note** | `⌘ + F` find bar with live highlighting |
+| **Resume where you were** | Every note remembers its caret and scroll position |
+| **Keyboard tabs** | `⌘ + 1…9` switches notes in the popover, `⌘ + N` new note, `⌘ + W` close |
 | **Voice transcription** | Live speech-to-text in multiple languages |
 
 **Keep it yours**
 
 | Feature | Description |
 |---|---|
-| **Self-destructing notes** | Set an expiry — DropNote notifies you, then removes the note |
+| **Self-destructing notes** | Set an expiry — DropNote notifies you and moves the note to Recently Deleted |
+| **Recently Deleted** | Deleting shows an *Undo* toast; deleted notes stay restorable for 7 days |
+| **Daily backups** | The last 7 days of backups; a damaged data file is set aside and restored automatically |
 | **Floating notes** | Pin an editable note above every window while you work |
 | **Note locking** | Password or Touch ID protection per note |
 | **Custom accent color** | Pick your own accent across the whole app |

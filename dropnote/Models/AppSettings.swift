@@ -17,6 +17,21 @@ struct HotKeySettings: Codable, Equatable {
         modifiers: UInt32(cmdKey | optionKey),
         keyLabel: "N"
     )
+
+    /// ⌃⌥D — opens the menu bar popover. Control+Option is rarely taken by
+    /// other apps, unlike most Command combinations.
+    static let defaultPopover = HotKeySettings(
+        keyCode: 2, // D key
+        modifiers: UInt32(controlKey | optionKey),
+        keyLabel: "D"
+    )
+
+    /// ⌃⌥C — the quick-capture field.
+    static let defaultCapture = HotKeySettings(
+        keyCode: 8, // C key
+        modifiers: UInt32(controlKey | optionKey),
+        keyLabel: "C"
+    )
 }
 
 struct AppSettings: Codable {
@@ -51,6 +66,17 @@ struct AppSettings: Codable {
     var noteRelockMode: String = "onSwitch"
     /// Minutes before re-locking when `noteRelockMode == "timer"`.
     var noteRelockMinutes: Int = 5
+    /// Global shortcut that toggles the menu bar popover.
+    var popoverHotKey: HotKeySettings = .defaultPopover
+    /// Global shortcut for the quick-capture field.
+    var captureHotKey: HotKeySettings = .defaultCapture
+    /// The note quick capture and the "Add to DropNote" service append to.
+    /// Created on first use; nil until then (or after it was deleted).
+    var inboxNoteID: UUID? = nil
+    /// Notify on the due day of an open todo.
+    var todoRemindersEnabled: Bool = true
+    /// Hour of the day (0–23) the due-day reminder fires.
+    var todoReminderHour: Int = 9
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -77,6 +103,11 @@ struct AppSettings: Codable {
         showTranscriptionTabTitle = try c.decodeIfPresent(Bool.self,        forKey: .showTranscriptionTabTitle) ?? false
         noteRelockMode         = try c.decodeIfPresent(String.self,         forKey: .noteRelockMode)         ?? "onSwitch"
         noteRelockMinutes      = try c.decodeIfPresent(Int.self,            forKey: .noteRelockMinutes)      ?? 5
+        popoverHotKey          = try c.decodeIfPresent(HotKeySettings.self, forKey: .popoverHotKey)          ?? .defaultPopover
+        captureHotKey          = try c.decodeIfPresent(HotKeySettings.self, forKey: .captureHotKey)          ?? .defaultCapture
+        inboxNoteID            = try c.decodeIfPresent(UUID.self,           forKey: .inboxNoteID)
+        todoRemindersEnabled   = try c.decodeIfPresent(Bool.self,           forKey: .todoRemindersEnabled)   ?? true
+        todoReminderHour       = try c.decodeIfPresent(Int.self,            forKey: .todoReminderHour)       ?? 9
     }
 
     init(
@@ -102,7 +133,12 @@ struct AppSettings: Codable {
         showTodoTabTitle: Bool = true,
         showTranscriptionTabTitle: Bool = false,
         noteRelockMode: String = "onSwitch",
-        noteRelockMinutes: Int = 5
+        noteRelockMinutes: Int = 5,
+        popoverHotKey: HotKeySettings = .defaultPopover,
+        captureHotKey: HotKeySettings = .defaultCapture,
+        inboxNoteID: UUID? = nil,
+        todoRemindersEnabled: Bool = true,
+        todoReminderHour: Int = 9
     ) {
         self.showInDock = showInDock
         self.startOnBoot = startOnBoot
@@ -127,5 +163,10 @@ struct AppSettings: Codable {
         self.showTranscriptionTabTitle = showTranscriptionTabTitle
         self.noteRelockMode = noteRelockMode
         self.noteRelockMinutes = noteRelockMinutes
+        self.popoverHotKey = popoverHotKey
+        self.captureHotKey = captureHotKey
+        self.inboxNoteID = inboxNoteID
+        self.todoRemindersEnabled = todoRemindersEnabled
+        self.todoReminderHour = todoReminderHour
     }
 }

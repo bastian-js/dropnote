@@ -24,6 +24,8 @@ struct Note: Codable, Identifiable, Equatable {
     /// While set, `text`/`attributedTextRTF`/`versions` are empty: the note hasn't been
     /// decrypted yet. `NotesStore.unseal(id:)` opens it after authentication.
     var sealedContent: Data?
+    /// Set while the note sits in "Recently Deleted"; nil for live notes.
+    var deletedAt: Date?
 
     static let maxVersions = 10
 
@@ -57,7 +59,7 @@ struct Note: Codable, Identifiable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, text, isPinned, isLocked, attributedTextRTF, lastModified, expiryDate, versions, sealedContent
+        case id, title, text, isPinned, isLocked, attributedTextRTF, lastModified, expiryDate, versions, sealedContent, deletedAt
     }
 
     init(id: UUID = UUID(),
@@ -69,7 +71,8 @@ struct Note: Codable, Identifiable, Equatable {
          lastModified: Date? = nil,
          expiryDate: Date? = nil,
          versions: [NoteVersion] = [],
-         sealedContent: Data? = nil) {
+         sealedContent: Data? = nil,
+         deletedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.text = text
@@ -80,6 +83,7 @@ struct Note: Codable, Identifiable, Equatable {
         self.expiryDate = expiryDate
         self.versions = versions
         self.sealedContent = sealedContent
+        self.deletedAt = deletedAt
     }
 
     // Backward-compatible decoding: new fields default when missing.
@@ -95,5 +99,6 @@ struct Note: Codable, Identifiable, Equatable {
         expiryDate        = try c.decodeIfPresent(Date.self,           forKey: .expiryDate)
         versions          = try c.decodeIfPresent([NoteVersion].self,  forKey: .versions) ?? []
         sealedContent     = try c.decodeIfPresent(Data.self,           forKey: .sealedContent)
+        deletedAt         = try c.decodeIfPresent(Date.self,           forKey: .deletedAt)
     }
 }

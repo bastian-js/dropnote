@@ -1,10 +1,30 @@
 import Cocoa
 import SwiftUI
 
+extension Notification.Name {
+    /// A caller asked the notes window to show a specific section.
+    static let fullWindowSelectionRequested = Notification.Name("FullWindowSelectionRequested")
+}
+
 final class FullWindowController: NSObject, NSWindowDelegate {
     static let shared = FullWindowController()
 
     private var window: NSWindow?
+    /// Picked up by `FullWindowView` — on appear for a fresh window, or through
+    /// `fullWindowSelectionRequested` for one that's already open.
+    private var pendingSelection: FullWindowSelection?
+
+    /// Opens the window on a specific section (e.g. Recently Deleted).
+    func show(selecting selection: FullWindowSelection) {
+        pendingSelection = selection
+        show()
+        NotificationCenter.default.post(name: .fullWindowSelectionRequested, object: nil)
+    }
+
+    func consumePendingSelection() -> FullWindowSelection? {
+        defer { pendingSelection = nil }
+        return pendingSelection
+    }
 
     private override init() {
         super.init()

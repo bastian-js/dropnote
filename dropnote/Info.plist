@@ -11,5 +11,43 @@
 	<string>DropNote uses the microphone to transcribe your voice into notes.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>DropNote uses speech recognition to convert your voice to text.</string>
+
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Add to DropNote Inbox</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>addToInbox</string>
+			<key>NSPortName</key>
+			<string>DropNote</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+			</array>
+			<key>NSRequiredContext</key>
+			<dict/>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>New DropNote from Selection</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>newNoteFromSelection</string>
+			<key>NSPortName</key>
+			<string>DropNote</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+			</array>
+			<key>NSRequiredContext</key>
+			<dict/>
+		</dict>
+	</array>
 </dict>
 </plist>

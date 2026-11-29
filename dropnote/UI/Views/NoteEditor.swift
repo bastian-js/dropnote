@@ -20,6 +20,12 @@ struct NoteEditor: View {
     @State private var displayLocked: Bool? = nil
     @State private var lockOpen = false
 
+    /// Words in the current selection, nil when nothing is selected.
+    @State private var selectedWordCount: Int?
+    /// Brief "Added to Todos" confirmation after ⇧⌘T, shown in the counter row.
+    @State private var todoFeedback: String?
+    @State private var todoFeedbackToken = UUID()
+
     private var note: Note? { store.note(noteID) }
 
     var body: some View {
@@ -46,7 +52,32 @@ struct NoteEditor: View {
         .onChange(of: noteID) { _, _ in
             displayLocked = isNoteLocked
             lockOpen = false
+            selectedWordCount = nil
+            todoFeedback = nil
         }
+        .onReceive(NotificationCenter.default.publisher(for: .todosCreatedFromNote)) { notification in
+            guard (notification.object as? UUID) == noteID else { return }
+            let count = notification.userInfo?["count"] as? Int ?? 1
+            showTodoFeedback(count == 1 ? "Added to Todos" : "Added \(count) todos")
+        }
+    }
+
+    private func showTodoFeedback(_ message: String) {
+        let token = UUID()
+        todoFeedbackToken = token
+        withAnimation(.easeOut(duration: 0.15)) { todoFeedback = message }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            guard todoFeedbackToken == token else { return }
+            withAnimation(.easeIn(duration: 0.2)) { todoFeedback = nil }
+        }
+    }
+
+    private func wordCounterText(for note: Note) -> String {
+        let total = WordCount.count(in: note)
+        if let selected = selectedWordCount {
+            return "Words: \(selected) of \(total)"
+        }
+        return "Words: \(total)"
     }
 
     @ViewBuilder
@@ -74,19 +105,28 @@ struct NoteEditor: View {
                 attributedTextRTF: note.attributedTextRTF,
                 onChange: { text, rtf in
                     store.updateContent(id: noteID, text: text, rtf: rtf)
-                }
+                },
+                onSelectionWordCount: { selectedWordCount = $0 }
             )
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Words Counter unten links
-            if showWordCounter {
+            // Words counter bottom left — "Words: 12 of 340" while text is selected.
+            // Also hosts the short confirmation after ⇧⌘T.
+            if showWordCounter || todoFeedback != nil {
                 HStack {
-                    Text("Words: \(WordCount.count(in: note))")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
+                    if let todoFeedback {
+                        Label(todoFeedback, systemImage: "checkmark.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.accentColor)
+                            .transition(.opacity)
+                    } else {
+                        Text(wordCounterText(for: note))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
                     Spacer()
                 }
                 .padding(.horizontal, 12)

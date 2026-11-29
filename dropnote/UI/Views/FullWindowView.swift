@@ -7,6 +7,7 @@ import LocalAuthentication
 enum FullWindowSelection: Equatable {
     case todos
     case transcription
+    case trash
     case note(UUID)
 }
 
@@ -22,8 +23,6 @@ struct FullWindowView: View {
     @State private var unlockedNoteIDs: Set<UUID> = []
     @State private var themeMode: String
     @State private var showWordCounter: Bool
-    @State private var showDeleteAlert = false
-    @State private var pendingDeleteId: UUID? = nil
     @State private var expiryNoteID: UUID?
 
     init() {
@@ -71,8 +70,9 @@ struct FullWindowView: View {
                     notes: notes,
                     selection: $selection,
                     pendingTodosCount: pendingTodosCount,
+                    trashCount: store.trash.count,
                     onAddNote: addNote,
-                    onDeleteNote: { id in pendingDeleteId = id; showDeleteAlert = true },
+                    onDeleteNote: { id in deleteNote(noteId: id) },
                     onTogglePin: { id in store.togglePin(id: id) },
                     onOpenSettings: { SettingsWindowController.shared.show() },
                     onCollapse: {
@@ -105,20 +105,22 @@ struct FullWindowView: View {
                 Divider()
                 mainContent
             }
+            .overlay(alignment: .bottom) {
+                UndoDeleteToast()
+                    .padding(.bottom, 20)
+            }
         }
         } // ZStack
         .frame(minWidth: 760, minHeight: 520)
         .appAccent()
         .preferredColorScheme(resolvedColorScheme())
-        .alert("Delete note?", isPresented: $showDeleteAlert) {
-            Button("Delete", role: .destructive) {
-                if let id = pendingDeleteId { deleteNote(noteId: id) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This note will be permanently deleted.")
+        .onAppear {
+            loadData()
+            applyPendingSelection()
         }
-        .onAppear { loadData() }
+        .onReceive(NotificationCenter.default.publisher(for: .fullWindowSelectionRequested)) { _ in
+            applyPendingSelection()
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SettingsChanged"))) { _ in
             let s = SettingsService.shared.settings
             themeMode       = s.themeMode
@@ -186,6 +188,12 @@ struct FullWindowView: View {
                     .padding(.bottom, 2)
                 Spacer()
 
+            case .trash:
+                Text("Recently Deleted")
+                    .font(.system(.title2, design: .rounded).weight(.semibold))
+                    .padding(.bottom, 2)
+                Spacer()
+
             case .note(let id):
                 if let note = store.note(id) {
                     // Title binding resolves the note by id on every read/write,
@@ -220,6 +228,11 @@ struct FullWindowView: View {
         case .transcription:
             transcriptionArea
 
+        case .trash:
+            RecentlyDeletedView(onRestored: { id in
+                withAnimation { selection = .note(id) }
+            })
+
         case .note:
             if let id = selectedNoteID {
                 FullWindowEditor(
@@ -227,7 +240,7 @@ struct FullWindowView: View {
                     unlockedNoteIDs: $unlockedNoteIDs,
                     showWordCounter: showWordCounter,
                     onAddNote: addNote,
-                    onDelete: { pendingDeleteId = id; showDeleteAlert = true },
+                    onDelete: { deleteNote(noteId: id) },
                     onTogglePin: { store.togglePin(id: id) },
                     onToggleLock: { toggleLock(noteId: id) },
                     onUnlock: { unlockNote(noteId: id) }
@@ -261,8 +274,17 @@ struct FullWindowView: View {
     private var todosArea: some View {
         HStack(alignment: .top, spacing: 0) {
             Spacer(minLength: 40)
-            TodoListView(todos: $todoService.todos, compact: false, showBorder: false, onSave: todoService.save)
-                .frame(maxWidth: 700)
+            TodoListView(
+                todos: $todoService.todos,
+                compact: false,
+                showBorder: false,
+                onSave: todoService.save,
+                onOpenNote: { id in
+                    guard store.contains(id) else { return }
+                    withAnimation { selection = .note(id) }
+                }
+            )
+            .frame(maxWidth: 700)
             Spacer(minLength: 40)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -303,6 +325,11 @@ struct FullWindowView: View {
     }
 
     // MARK: - Note Actions
+
+    private func applyPendingSelection() {
+        guard let requested = FullWindowController.shared.consumePendingSelection() else { return }
+        withAnimation(.easeInOut(duration: 0.12)) { selection = requested }
+    }
 
     private func addNote() {
         let note = store.addNote()
@@ -376,6 +403,7 @@ struct FullWindowSidebar: View {
     let notes: [Note]
     @Binding var selection: FullWindowSelection
     let pendingTodosCount: Int
+    var trashCount: Int = 0
 
     let onAddNote: () -> Void
     let onDeleteNote: (UUID) -> Void
@@ -392,6 +420,7 @@ struct FullWindowSidebar: View {
 
     private var isTodosSelected: Bool { selection == .todos }
     private var isTranscriptionSelected: Bool { selection == .transcription }
+    private var isTrashSelected: Bool { selection == .trash }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -419,6 +448,7 @@ struct FullWindowSidebar: View {
                     }
                     .padding(.horizontal, 6)
                     if notes.isEmpty { emptyNotesState }
+                    if trashCount > 0 || isTrashSelected { trashItem }
                 }
                 .padding(.bottom, 8)
             }
@@ -527,6 +557,43 @@ struct FullWindowSidebar: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
         .padding(.bottom, 2)
+    }
+
+    // MARK: Recently Deleted Item
+
+    /// Only listed while there's something in it (or it's open), so it doesn't
+    /// add a permanent row for a rarely used place.
+    @ViewBuilder
+    private var trashItem: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.12)) { selection = .trash }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(isTrashSelected ? .accentColor : .secondary)
+                    .frame(width: 18)
+                Text("Recently Deleted")
+                    .font(.system(size: 12.5, weight: isTrashSelected ? .semibold : .medium))
+                    .foregroundColor(isTrashSelected ? .accentColor : .secondary)
+                Spacer()
+                if trashCount > 0 {
+                    Text("\(trashCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isTrashSelected ? Color.accentColor.opacity(0.1) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .padding(.top, 10)
     }
 
     // MARK: Notes Section

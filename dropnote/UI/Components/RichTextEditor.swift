@@ -19,6 +19,55 @@ struct RichTextEditor: NSViewRepresentable {
     let attributedTextRTF: Data?
     /// Called on every edit with the new plain text and its RTF representation.
     var onChange: (String, Data?) -> Void = { _, _ in }
+    /// Word count of the current selection, or nil when nothing is selected.
+    var onSelectionWordCount: (Int?) -> Void = { _ in }
+
+    // MARK: Caret & scroll memory
+
+    /// Where the caret and the scroll position were in each note, so switching
+    /// back to a note resumes exactly there instead of at the top. Shared by
+    /// every editor (popover, notes window, floating note); kept in memory only.
+    private struct SavedPosition {
+        var selection: NSRange
+        var scrollOrigin: NSPoint
+    }
+    private static var savedPositions: [UUID: SavedPosition] = [:]
+
+    private static func savePosition(of textView: NSTextView, for id: UUID?) {
+        guard let id else { return }
+        let origin = textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        savedPositions[id] = SavedPosition(selection: textView.selectedRange(), scrollOrigin: origin)
+    }
+
+    /// Puts the caret and scroll position back. Runs a turn later, once the text
+    /// view sits in its scroll view with a real size.
+    private static func restorePosition(in textView: NSTextView, for id: UUID) {
+        guard let saved = savedPositions[id] else { return }
+
+        let length = (textView.string as NSString).length
+        let location = min(saved.selection.location, length)
+        textView.setSelectedRange(NSRange(
+            location: location,
+            length: min(saved.selection.length, length - location)
+        ))
+
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView,
+                  let scrollView = textView.enclosingScrollView,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else { return }
+            let clip = scrollView.contentView
+            // Lay out only as far as needed to scroll there (layout is non-contiguous).
+            layoutManager.ensureLayout(forBoundingRect: NSRect(
+                x: 0, y: 0,
+                width: textContainer.size.width,
+                height: saved.scrollOrigin.y + clip.bounds.height
+            ), in: textContainer)
+            let maxY = max(0, textView.frame.height - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: 0, y: min(max(saved.scrollOrigin.y, 0), maxY)))
+            scrollView.reflectScrolledClipView(clip)
+        }
+    }
 
     private static let rtfCache: NSCache<NSData, NSAttributedString> = {
         let cache = NSCache<NSData, NSAttributedString>()
@@ -41,6 +90,7 @@ struct RichTextEditor: NSViewRepresentable {
         var loadedContentID: UUID?
         var lastLoadedRTF: Data?
         var isProgrammaticUpdate = false
+        private var lastSelectionWordCount: Int?
 
         // Inline link previews
         weak var textView: NSTextView?
@@ -83,6 +133,21 @@ struct RichTextEditor: NSViewRepresentable {
 
             parent.onChange(plain, rtfData)
             updateLinkPreviews()
+        }
+
+        /// Feeds the word counter's "selected of total" display.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            let range = textView.selectedRange()
+            let ns = textView.string as NSString
+            let count: Int? = (range.length > 0 && NSMaxRange(range) <= ns.length)
+                ? WordCount.count(in: ns.substring(with: range))
+                : nil
+            guard count != lastSelectionWordCount else { return }
+            lastSelectionWordCount = count
+            // Never mutate SwiftUI state from inside a view update.
+            let report = parent.onSelectionWordCount
+            DispatchQueue.main.async { report(count) }
         }
 
         // MARK: - Inline Link Previews
@@ -288,8 +353,16 @@ struct RichTextEditor: NSViewRepresentable {
         context.coordinator.loadedContentID = contentID
         context.coordinator.lastLoadedRTF = attributedTextRTF
         loadDocument(into: textView, coordinator: context.coordinator, resetCaret: true)
+        Self.restorePosition(in: textView, for: contentID)
         DispatchQueue.main.async { context.coordinator.updateLinkPreviews() }
         return scrollView
+    }
+
+    /// The editor is going away (tab switched to a locked note, window closed):
+    /// remember where the user was.
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        guard let textView = nsView.documentView as? NSTextView else { return }
+        savePosition(of: textView, for: coordinator.loadedContentID)
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
@@ -303,10 +376,12 @@ struct RichTextEditor: NSViewRepresentable {
 
         // A different note is being shown: replace the whole document.
         if coordinator.loadedContentID != contentID {
+            Self.savePosition(of: textView, for: coordinator.loadedContentID)
             coordinator.loadedContentID = contentID
             coordinator.lastLoadedRTF = attributedTextRTF
             coordinator.clearLinkPreviews()
             loadDocument(into: textView, coordinator: coordinator, resetCaret: true)
+            Self.restorePosition(in: textView, for: contentID)
             DispatchQueue.main.async { coordinator.updateLinkPreviews() }
             return
         }
@@ -357,6 +432,10 @@ struct RichTextEditor: NSViewRepresentable {
         textView.allowsUndo = true
         textView.isAutomaticLinkDetectionEnabled = true
 
+        // ⌘F: the standard find bar, highlighting matches as you type.
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+
         // Only lay out text that's visible; saves significant memory for long notes.
         textView.layoutManager?.allowsNonContiguousLayout = true
 
@@ -373,6 +452,7 @@ struct RichTextEditor: NSViewRepresentable {
 
         coordinator.isProgrammaticUpdate = true
         defer { coordinator.isProgrammaticUpdate = false }
+        (textView as? DropNoteTextView)?.noteID = contentID
 
         if let rtfData = attributedTextRTF, let attributed = Self.attributedString(from: rtfData) {
             textView.textStorage?.setAttributedString(attributed)
@@ -439,12 +519,28 @@ struct RichTextEditor: NSViewRepresentable {
 
 // MARK: - DropNoteTextView
 
-private final class DropNoteTextView: NSTextView {
+extension Notification.Name {
+    /// Posted after ⇧⌘T turned lines into todos. `object` is the note's id,
+    /// `userInfo["count"]` the number of todos created.
+    static let todosCreatedFromNote = Notification.Name("TodosCreatedFromNote")
+}
+
+final class DropNoteTextView: NSTextView {
+    /// The note this view is editing; set on every document load.
+    var noteID: UUID?
 
     // Handle edit shortcuts directly so they work in every window context
     // without relying on the menu system or the SwiftUI/AppKit responder chain.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "t",
+           window?.firstResponder === self {
+            makeTodoFromLine(nil)
+            return true
+        }
+
+        guard flags == .command,
               let ch = event.charactersIgnoringModifiers else {
             return super.performKeyEquivalent(with: event)
         }
@@ -473,6 +569,65 @@ private final class DropNoteTextView: NSTextView {
         textStorage?.replaceCharacters(in: range, with: insertion)
         setSelectedRange(NSRange(location: range.location + (plain as NSString).length, length: 0))
         didChangeText()
+    }
+
+    // MARK: Line → Todo
+
+    /// ⇧⌘T: turns the caret's line — or every line the selection touches — into
+    /// todos linked back to this note. The note's text is left as it is.
+    @objc func makeTodoFromLine(_ sender: Any?) {
+        let titles = todoTitlesForSelection()
+        guard !titles.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        let items = titles.map { TodoItem(title: $0, sourceNoteID: noteID) }
+        TodoFileService.shared.add(items)
+        NotificationCenter.default.post(
+            name: .todosCreatedFromNote,
+            object: noteID,
+            userInfo: ["count": items.count]
+        )
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let count = todoTitlesForSelection().count
+        guard count > 0 else { return menu }
+        let item = NSMenuItem(
+            title: count > 1 ? "Make \(count) Todos from Lines" : "Make Todo from Line",
+            action: #selector(makeTodoFromLine(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        menu.insertItem(item, at: 0)
+        menu.insertItem(.separator(), at: 1)
+        return menu
+    }
+
+    private func todoTitlesForSelection() -> [String] {
+        let ns = string as NSString
+        guard ns.length > 0 else { return [] }
+        let selection = selectedRange()
+        let location = min(selection.location, ns.length)
+        let length = min(selection.length, ns.length - location)
+        let lines = ns.substring(with: ns.lineRange(for: NSRange(location: location, length: length)))
+        return lines
+            .components(separatedBy: .newlines)
+            .map(Self.todoTitle(fromLine:))
+            .filter { !$0.isEmpty }
+    }
+
+    /// The line without list markers: "- ", "• ", "* ", "[ ] ", "- [x] ", "1. ", "2) ".
+    static func todoTitle(fromLine line: String) -> String {
+        var title = line.trimmingCharacters(in: .whitespaces)
+        if let marker = title.range(
+            of: #"^(?:[-*•–]\s+)?(?:\[[ xX]?\]\s*)?(?:\d+[.)]\s+)?"#,
+            options: .regularExpression
+        ) {
+            title.removeSubrange(marker)
+        }
+        return title.trimmingCharacters(in: .whitespaces)
     }
 }
 

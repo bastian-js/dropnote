@@ -8,6 +8,8 @@ struct TodoListView: View {
     var showBorder: Bool = true
     var hideCompleted: Bool = false
     let onSave: () -> Void
+    /// Opens the note a todo was made from (⇧⌘T). Nil hides the link.
+    var onOpenNote: ((UUID) -> Void)? = nil
 
     @State private var quickAddTitle: String = ""
     @State private var showingAddSheet = false
@@ -142,7 +144,14 @@ struct TodoListView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
                 ForEach(pendingTodos) { todo in
-                    TodoRow(todo: todo, compact: compact, onToggle: toggleTodo, onDelete: deleteTodo)
+                    TodoRow(
+                        todo: todo,
+                        compact: compact,
+                        sourceNoteTitle: sourceNoteTitle(for: todo),
+                        onToggle: toggleTodo,
+                        onDelete: deleteTodo,
+                        onOpenSource: onOpenNote
+                    )
                 }
                 if !hideCompleted && !completedTodos.isEmpty {
                     if !compact {
@@ -167,7 +176,14 @@ struct TodoListView: View {
                         .padding(.bottom, 2)
                     }
                     ForEach(completedTodos) { todo in
-                        TodoRow(todo: todo, compact: compact, onToggle: toggleTodo, onDelete: deleteTodo)
+                        TodoRow(
+                        todo: todo,
+                        compact: compact,
+                        sourceNoteTitle: sourceNoteTitle(for: todo),
+                        onToggle: toggleTodo,
+                        onDelete: deleteTodo,
+                        onOpenSource: onOpenNote
+                    )
                     }
                 }
                 if todos.isEmpty { emptyState }
@@ -210,6 +226,13 @@ struct TodoListView: View {
         withAnimation { todos.removeAll { $0.id == id } }
         onSave()
     }
+
+    /// Title of the note a todo came from, while that note still exists.
+    private func sourceNoteTitle(for todo: TodoItem) -> String? {
+        guard onOpenNote != nil, let id = todo.sourceNoteID,
+              let note = NotesStore.shared.note(id) else { return nil }
+        return note.title.isEmpty ? "Untitled note" : note.title
+    }
 }
 
 // MARK: - TodoRow
@@ -217,8 +240,11 @@ struct TodoListView: View {
 struct TodoRow: View {
     let todo: TodoItem
     var compact: Bool = false
+    /// Set when the todo was made from a note that still exists.
+    var sourceNoteTitle: String? = nil
     let onToggle: (UUID) -> Void
     let onDelete: (UUID) -> Void
+    var onOpenSource: ((UUID) -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -237,7 +263,7 @@ struct TodoRow: View {
                         .foregroundColor(todo.isCompleted ? .secondary : .primary)
                         .lineLimit(compact ? 1 : 2)
 
-                    if !compact, (todo.dueDate != nil || !todo.tags.isEmpty) {
+                    if !compact, (todo.dueDate != nil || !todo.tags.isEmpty || sourceNoteTitle != nil) {
                         metaBadges
                     }
                 }
@@ -254,6 +280,10 @@ struct TodoRow: View {
             .padding(.vertical, compact ? 6 : 8)
             .contentShape(Rectangle())
             .contextMenu {
+                if let id = todo.sourceNoteID, sourceNoteTitle != nil, let onOpenSource {
+                    Button("Open Note") { onOpenSource(id) }
+                    Divider()
+                }
                 Button("Delete", role: .destructive) { onDelete(todo.id) }
             }
 
@@ -277,6 +307,20 @@ struct TodoRow: View {
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(Capsule().fill(Self.tagColor(tag).opacity(0.12)))
                     .foregroundColor(Self.tagColor(tag))
+            }
+            if let sourceNoteTitle, let id = todo.sourceNoteID, let onOpenSource {
+                Button { onOpenSource(id) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "note.text").font(.system(size: 9))
+                        Text(sourceNoteTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open “\(sourceNoteTitle)”")
             }
         }
     }

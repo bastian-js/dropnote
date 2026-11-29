@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Combine
 
 /// The single source of truth for notes.
@@ -22,12 +23,29 @@ final class NotesStore: ObservableObject {
     /// False until the first disk load finished — drives the loading placeholder.
     @Published private(set) var isLoaded = false
 
+    /// "Recently Deleted", newest first. Notes stay here for `trashRetention`.
+    @Published private(set) var trash: [Note] = []
+    static let trashRetention: TimeInterval = 7 * 24 * 60 * 60
+
+    /// The most recent delete, for the "Note deleted · Undo" toast.
+    struct Deletion: Equatable {
+        let noteID: UUID
+        let title: String
+        /// Where the note was, so Undo puts it back in the same spot.
+        let index: Int
+        let token = UUID()
+    }
+    @Published private(set) var lastDeletion: Deletion?
+
     private let service = NotesFileService.shared
     private var saveWork: DispatchWorkItem?
     private var isLoading = false
     /// A save that was requested before the first load finished. Writing then would
     /// truncate `notes.json` to whatever little was in memory.
     private var needsSaveAfterLoad = false
+    /// Work waiting for the first load (a Services request or a drop that
+    /// arrived while the app was still starting up).
+    private var loadWaiters: [() -> Void] = []
 
     private init() {}
 
@@ -40,6 +58,7 @@ final class NotesStore: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let loaded = self?.service.loadNotes() ?? []
+            let loadedTrash = self?.service.loadTrash() ?? []
             let (repaired, didRepair) = Self.repairMissingPlainText(loaded)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -48,14 +67,34 @@ final class NotesStore: ObservableObject {
                 // letting the disk copy overwrite it.
                 let created = Set(self.notes.map(\.id))
                 self.notes = repaired.filter { !created.contains($0.id) } + self.notes
+                self.trash = loadedTrash
                 self.isLoaded = true
                 NoteSearchService.shared.indexNotes(with: self.notes)
                 if self.needsSaveAfterLoad || didRepair {
                     self.needsSaveAfterLoad = false
                     self.saveNow()
                 }
+                self.purgeExpiredTrash()
+                self.runLoadWaiters()
             }
         }
+    }
+
+    /// Runs `block` on the main thread once the notes are loaded — right away if
+    /// they already are.
+    func whenLoaded(_ block: @escaping () -> Void) {
+        if isLoaded {
+            block()
+        } else {
+            loadWaiters.append(block)
+            loadIfNeeded()
+        }
+    }
+
+    private func runLoadWaiters() {
+        let waiters = loadWaiters
+        loadWaiters.removeAll()
+        waiters.forEach { $0() }
     }
 
     /// Fills in `text` for notes that only carry rich text.
@@ -87,6 +126,7 @@ final class NotesStore: ObservableObject {
         notes = loaded
         isLoaded = true
         NoteSearchService.shared.indexNotes(with: loaded)
+        runLoadWaiters()
     }
 
     // MARK: - Lookup
@@ -173,15 +213,149 @@ final class NotesStore: ObservableObject {
         return note
     }
 
+    /// Moves the note to "Recently Deleted" and offers an Undo toast. Nothing is
+    /// destroyed here — see `deletePermanently(trashedID:)`.
     func delete(id: UUID) {
         guard let i = index(of: id) else { return }
-        notes.remove(at: i)
-        saveNow()
+        let note = notes[i]
+        moveToTrash(ids: [id])
+        lastDeletion = Deletion(noteID: id, title: note.title, index: i)
     }
 
+    /// Moves notes to "Recently Deleted" without a toast (expiry sweep). A pending
+    /// self-destruct is cleared, or restoring the note would expire it again.
+    func moveToTrash(ids: Set<UUID>) {
+        let now = Date()
+        var moved: [Note] = []
+        notes.removeAll { note in
+            guard ids.contains(note.id) else { return false }
+            var trashed = note
+            trashed.deletedAt = now
+            trashed.expiryDate = nil
+            moved.append(trashed)
+            return true
+        }
+        guard !moved.isEmpty else { return }
+        trash.insert(contentsOf: moved, at: 0)
+        saveNow()
+        saveTrash()
+    }
+
+    /// Wipes every note, including "Recently Deleted" (Settings → Danger Zone).
     func deleteAll() {
         notes.removeAll()
+        trash.removeAll()
+        lastDeletion = nil
         saveNow()
+        saveTrash()
+    }
+
+    // MARK: - Recently Deleted
+
+    /// Puts a deleted note back. `index` restores its old slot (Undo); without
+    /// one it goes right after the pinned notes. Returns false if it's gone.
+    @discardableResult
+    func restore(id: UUID, at index: Int? = nil) -> Bool {
+        guard let t = trash.firstIndex(where: { $0.id == id }) else { return false }
+        var note = trash.remove(at: t)
+        note.deletedAt = nil
+
+        let pinnedCount = notes.prefix { $0.isPinned }.count
+        let target = index ?? (note.isPinned ? 0 : pinnedCount)
+        notes.insert(note, at: min(max(target, 0), notes.count))
+
+        if lastDeletion?.noteID == id { lastDeletion = nil }
+        saveNow()
+        saveTrash()
+        return true
+    }
+
+    /// Undo for the toast.
+    func undoLastDeletion() {
+        guard let deletion = lastDeletion else { return }
+        restore(id: deletion.noteID, at: deletion.index)
+        lastDeletion = nil
+    }
+
+    func dismissLastDeletion(token: UUID) {
+        if lastDeletion?.token == token { lastDeletion = nil }
+    }
+
+    func deletePermanently(trashedID id: UUID) {
+        trash.removeAll { $0.id == id }
+        if lastDeletion?.noteID == id { lastDeletion = nil }
+        saveTrash()
+    }
+
+    func emptyTrash() {
+        guard !trash.isEmpty else { return }
+        trash.removeAll()
+        lastDeletion = nil
+        saveTrash()
+    }
+
+    /// Drops notes that have been in "Recently Deleted" longer than the retention.
+    func purgeExpiredTrash() {
+        guard isLoaded else { return }
+        let cutoff = Date().addingTimeInterval(-Self.trashRetention)
+        let before = trash.count
+        trash.removeAll { ($0.deletedAt ?? .distantPast) < cutoff }
+        if trash.count != before { saveTrash() }
+    }
+
+    func trashedNote(_ id: UUID) -> Note? {
+        trash.first { $0.id == id }
+    }
+
+    // MARK: - Appending
+
+    /// Appends `addition` on a new line at the end of a note, keeping its rich
+    /// text intact. Refuses locked notes — their body isn't ours to rewrite
+    /// without the user unlocking it. Returns whether the text was added.
+    @discardableResult
+    func append(_ addition: String, toNoteID id: UUID) -> Bool {
+        guard let i = index(of: id), !notes[i].isLocked, !notes[i].isSealed else { return false }
+        let trimmed = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        var note = notes[i]
+        let rich: NSMutableAttributedString? = note.attributedTextRTF.flatMap {
+            try? NSMutableAttributedString(
+                data: $0,
+                options: [.documentType: NSAttributedString.DocumentType.rtf],
+                documentAttributes: nil
+            )
+        }
+
+        let current = rich?.string ?? note.text
+        let isEmpty = current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let separator = (isEmpty || current.hasSuffix("\n")) ? "" : "\n"
+        let chunk = separator + trimmed
+
+        if let rich, !isEmpty {
+            rich.append(NSAttributedString(string: chunk, attributes: RichTextEditor.defaultAttributes))
+            note.attributedTextRTF = try? rich.data(
+                from: NSRange(location: 0, length: rich.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+            note.text = rich.string
+        } else if isEmpty {
+            // Nothing worth keeping yet: start the note with the capture.
+            let fresh = NSAttributedString(string: trimmed, attributes: RichTextEditor.defaultAttributes)
+            note.attributedTextRTF = try? fresh.data(
+                from: NSRange(location: 0, length: fresh.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            )
+            note.text = trimmed
+        } else {
+            note.text = current + chunk
+        }
+
+        note.updateModifiedDate()
+        note.captureVersionIfNeeded()
+        notes[i] = note
+        scheduleSave()
+        return true
     }
 
     /// Replaces the whole list (expiry sweep, restore-from-disk, …).
@@ -261,6 +435,14 @@ final class NotesStore: ObservableObject {
             service.saveNotes(snapshot)
         }
         NoteSearchService.shared.indexNotes(with: snapshot)
+    }
+
+    private func saveTrash() {
+        guard isLoaded else { return }
+        let snapshot = trash
+        DispatchQueue.global(qos: .utility).async { [service] in
+            service.saveTrash(snapshot)
+        }
     }
 
     // MARK: - Helpers
