@@ -18,6 +18,10 @@ struct NoteEditor: View {
     // Unlock reveal animation. `displayLocked` lags behind `isNoteLocked` so the
     // locked screen stays visible while the padlock opens in place, then reveals.
     @State private var displayLocked: Bool? = nil
+    /// The note `displayLocked` was set for. On a tab switch the view renders
+    /// once before `onChange(of: noteID)` runs; without this it would draw the
+    /// new note with the *previous* note's lock state for that frame.
+    @State private var displayLockedNoteID: UUID?
     @State private var lockOpen = false
 
     /// Words in the current selection, nil when nothing is selected.
@@ -31,7 +35,7 @@ struct NoteEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             if let note {
-                if displayLocked ?? isNoteLocked {
+                if showsLockedScreen {
                     lockedView
                 } else {
                     unlockedContent(note: note)
@@ -44,14 +48,13 @@ struct NoteEditor: View {
         )
         .frame(maxHeight: .infinity)
         .onAppear {
-            if displayLocked == nil { displayLocked = isNoteLocked }
+            if displayLocked == nil || displayLockedNoteID != noteID { syncDisplayLocked() }
         }
         .onChange(of: isNoteLocked) { _, nowLocked in
             handleLockChange(nowLocked: nowLocked)
         }
         .onChange(of: noteID) { _, _ in
-            displayLocked = isNoteLocked
-            lockOpen = false
+            syncDisplayLocked()
             selectedWordCount = nil
             todoFeedback = nil
         }
@@ -137,7 +140,26 @@ struct NoteEditor: View {
 
     // MARK: - Unlock Reveal Animation
 
+    /// Lock screen or editor? Falls back to the live state until `displayLocked`
+    /// belongs to the note on screen.
+    private var showsLockedScreen: Bool {
+        guard displayLockedNoteID == noteID, let displayLocked else { return isNoteLocked }
+        return displayLocked
+    }
+
+    private func syncDisplayLocked() {
+        displayLocked = isNoteLocked
+        displayLockedNoteID = noteID
+        lockOpen = false
+    }
+
     private func handleLockChange(nowLocked: Bool) {
+        // Switching tabs flips `isNoteLocked` too; that's not an unlock, so no
+        // padlock animation — just show the new note's state.
+        guard displayLockedNoteID == noteID else {
+            syncDisplayLocked()
+            return
+        }
         if nowLocked {
             // Re-locked: show the locked screen again with a closed padlock.
             displayLocked = true
@@ -148,8 +170,11 @@ struct NoteEditor: View {
         // then reveal the note. Keeps the "This note is locked" screen visible
         // instead of cutting to a separate overlay.
         guard displayLocked != false else { return }
+        let unlockedID = noteID
         withAnimation(.spring(response: 0.4, dampingFraction: 0.62)) { lockOpen = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            // The user may have switched to another note in the meantime.
+            guard displayLockedNoteID == unlockedID else { return }
             withAnimation(.easeInOut(duration: 0.3)) { displayLocked = false }
         }
     }
@@ -275,43 +300,31 @@ struct NoteEditor: View {
     // MARK: - Private Methods
 
     private func applyBoldFormatting() {
-        applyFormatting { textView in
-            TextFormattingHelper.toggleFontTrait(.bold, in: textView)
-        }
+        applyFormatting { $0.toggleBold(nil) }
     }
 
     private func applyItalicFormatting() {
-        applyFormatting { textView in
-            TextFormattingHelper.toggleFontTrait(.italic, in: textView)
-        }
+        applyFormatting { $0.toggleItalic(nil) }
     }
 
     private func applyUnderlineFormatting() {
-        applyFormatting { textView in
-            TextFormattingHelper.toggleUnderline(in: textView)
-        }
+        applyFormatting { $0.toggleUnderline(nil) }
     }
 
-    private func applyFormatting(_ action: (NSTextView) -> Void) {
-        guard store.contains(noteID), let textView = NSTextView.focused else { return }
+    /// Runs the text view's own formatting command — the same one ⌘B and the
+    /// right-click menu use — so it's undoable and saved through the normal edit
+    /// path.
+    private func applyFormatting(_ command: (DropNoteTextView) -> Void) {
+        guard store.contains(noteID),
+              let textView = NSTextView.focused as? DropNoteTextView else { return }
 
         let selectedRanges = textView.selectedRanges
-        action(textView)
-        updateNoteFromTextView(textView)
+        command(textView)
 
         DispatchQueue.main.async {
             textView.selectedRanges = selectedRanges
             textView.window?.makeFirstResponder(textView)
         }
-    }
-
-    private func updateNoteFromTextView(_ textView: NSTextView) {
-        let attributed = textView.attributedString()
-        let rtf = try? attributed.data(
-            from: NSRange(location: 0, length: attributed.length),
-            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
-        )
-        store.updateContent(id: noteID, text: textView.string, rtf: rtf)
     }
 }
 

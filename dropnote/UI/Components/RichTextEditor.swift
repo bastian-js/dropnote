@@ -533,11 +533,13 @@ final class DropNoteTextView: NSTextView {
     // without relying on the menu system or the SwiftUI/AppKit responder chain.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == [.command, .shift],
-           event.charactersIgnoringModifiers?.lowercased() == "t",
-           window?.firstResponder === self {
-            makeTodoFromLine(nil)
-            return true
+        let isFocused = window?.firstResponder === self
+        if flags == [.command, .shift], isFocused {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "t": makeTodoFromLine(nil);    return true
+            case "x": toggleStrikethrough(nil); return true
+            default: break
+            }
         }
 
         guard flags == .command,
@@ -549,6 +551,9 @@ final class DropNoteTextView: NSTextView {
         case "v": paste(nil);     return true
         case "x": cut(nil);       return true
         case "a": selectAll(nil); return true
+        case "b" where isFocused: toggleBold(nil);      return true
+        case "i" where isFocused: toggleItalic(nil);    return true
+        case "u" where isFocused: toggleUnderline(nil); return true
         case "z":
             if event.modifierFlags.contains(.shift) { undoManager?.redo() }
             else { undoManager?.undo() }
@@ -591,21 +596,13 @@ final class DropNoteTextView: NSTextView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event) ?? NSMenu()
-        let count = todoTitlesForSelection().count
-        guard count > 0 else { return menu }
-        let item = NSMenuItem(
-            title: count > 1 ? "Make \(count) Todos from Lines" : "Make Todo from Line",
-            action: #selector(makeTodoFromLine(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
-        menu.insertItem(item, at: 0)
-        menu.insertItem(.separator(), at: 1)
-        return menu
+        // Let NSTextView do its right-click housekeeping (selecting the word under
+        // the pointer), but show our short menu instead of the long system one.
+        _ = super.menu(for: event)
+        return makeContextMenu(for: event)
     }
 
-    private func todoTitlesForSelection() -> [String] {
+    func todoTitlesForSelection() -> [String] {
         let ns = string as NSString
         guard ns.length > 0 else { return [] }
         let selection = selectedRange()

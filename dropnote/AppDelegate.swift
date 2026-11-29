@@ -239,18 +239,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         formatMenuItem.submenu = formatMenu
         mainMenu.addItem(formatMenuItem)
 
-        let boldItem = NSMenuItem(title: "Bold", action: NSSelectorFromString("bold:"), keyEquivalent: "b")
+        let boldItem = NSMenuItem(title: "Bold", action: #selector(DropNoteTextView.toggleBold(_:)), keyEquivalent: "b")
         boldItem.keyEquivalentModifierMask = .command
 
-        let italicItem = NSMenuItem(title: "Italic", action: NSSelectorFromString("italic:"), keyEquivalent: "i")
+        let italicItem = NSMenuItem(title: "Italic", action: #selector(DropNoteTextView.toggleItalic(_:)), keyEquivalent: "i")
         italicItem.keyEquivalentModifierMask = .command
 
-        let underlineItem = NSMenuItem(title: "Underline", action: NSSelectorFromString("underline:"), keyEquivalent: "u")
+        let underlineItem = NSMenuItem(title: "Underline", action: #selector(DropNoteTextView.toggleUnderline(_:)), keyEquivalent: "u")
         underlineItem.keyEquivalentModifierMask = .command
+
+        let strikeItem = NSMenuItem(title: "Strikethrough", action: #selector(DropNoteTextView.toggleStrikethrough(_:)), keyEquivalent: "x")
+        strikeItem.keyEquivalentModifierMask = [.command, .shift]
+
+        let clearItem = NSMenuItem(title: "Clear Formatting", action: #selector(DropNoteTextView.clearFormatting(_:)), keyEquivalent: "")
 
         formatMenu.addItem(boldItem)
         formatMenu.addItem(italicItem)
         formatMenu.addItem(underlineItem)
+        formatMenu.addItem(strikeItem)
+        formatMenu.addItem(clearItem)
         formatMenu.addItem(.separator())
 
         let newNoteItem = NSMenuItem(title: "New Note", action: #selector(newNoteFromMenu(_:)), keyEquivalent: "n")

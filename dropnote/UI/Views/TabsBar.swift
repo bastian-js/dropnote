@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// The horizontal note tab strip in the popover.
 ///
@@ -42,6 +43,13 @@ struct TabsBar: View {
     // Drag-to-reorder
     var onMove: ((UUID, UUID) -> Void)? = nil
     @State private var draggingNoteID: UUID?
+
+    // Double-click-to-rename detection (see `handleTabTap`).
+    private struct TabTap {
+        let noteID: UUID
+        let time: TimeInterval
+    }
+    @State private var lastTabTap: TabTap?
 
     // Overflow tracking
     @State private var contentWidth: CGFloat = 0
@@ -399,16 +407,10 @@ struct TabsBar: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 6))
         .fixedSize(horizontal: true, vertical: false)
-        // Double-tap first so SwiftUI disambiguates before single-tap fires
-        .onTapGesture(count: 2) {
-            editedTabTitle = note.title
-            selectedNoteID = note.id
-            isEditingTabTitle = true
-        }
-        .onTapGesture(count: 1) {
-            onSelectNoteTab?(note.id)
-            selectedNoteID = note.id
-        }
+        // One tap gesture only. A `count: 2` gesture next to it makes SwiftUI hold
+        // back every single click until the double-click interval has run out, so
+        // switching tabs lagged visibly. Double-clicks are detected by hand instead.
+        .onTapGesture { handleTabTap(note) }
         .contextMenu {
             Button(note.isPinned ? "Unpin" : "Pin") { onRequestTogglePin(note.id) }
             Button("Edit Title") {
@@ -445,6 +447,26 @@ struct TabsBar: View {
     }
 
     // MARK: - Helpers
+
+    /// Selects the tab immediately; a second click on the same tab within the
+    /// system double-click interval starts renaming it.
+    private func handleTabTap(_ note: Note) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let isDoubleClick = lastTabTap.map {
+            $0.noteID == note.id && now - $0.time <= NSEvent.doubleClickInterval
+        } ?? false
+
+        if isDoubleClick {
+            lastTabTap = nil
+            editedTabTitle = note.title
+            selectedNoteID = note.id
+            isEditingTabTitle = true
+        } else {
+            lastTabTap = TabTap(noteID: note.id, time: now)
+            onSelectNoteTab?(note.id)
+            selectedNoteID = note.id
+        }
+    }
 
     private func commitTabTitleEdit(noteID: UUID) {
         let trimmed = editedTabTitle.trimmingCharacters(in: .whitespacesAndNewlines)
